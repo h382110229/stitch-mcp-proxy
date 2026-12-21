@@ -51,12 +51,23 @@ stitch-mcp-proxy/
 ├── .github/
 │   └── workflows/
 │       └── deploy.yml          # GitHub Actions 自动化部署流水线
+├── bin/
+│   └── stitch-agent-mcp.mjs    # Agent 专用 MCP stdio 桥接运行器（读取 .env 零密钥泄露）
+├── docs/
+│   ├── agent-mcp-guide.md      # 全平台 Agent 对接与 15 个 Stitch MCP 工具使用指南
+│   ├── credentials-management.md # 凭据管理、Cloudflare 认证与安全脱敏规范
+│   └── architecture-and-retrospective.md # 架构全景与技术复盘
+├── scripts/
+│   ├── setup-cloudflare-auth.ps1 / .sh  # Cloudflare 凭据与防盗刷密钥配置向导
+│   ├── test-stitch-proxy.ps1 / .sh      # 代理连通性与 Stitch 工具链全面诊断
+│   └── check-desensitization.ps1 / .sh  # GitHub 推送前凭据脱敏安全扫描器
 ├── src/
 │   └── index.ts                # Cloudflare Worker 反代核心逻辑（加固版）
-├── .gitignore                  # Git 忽略配置（已屏蔽本地敏感文档）
+├── .env.example                # 环境变量脱敏公开模板
+├── .gitignore                  # Git 忽略配置（已屏蔽本地私密凭据与文档）
 ├── package.json                # 项目依赖与 Scripts
 ├── tsconfig.json               # TypeScript 严格模式配置
-├── wrangler.jsonc              # Cloudflare Wrangler 配置文件
+├── wrangler.jsonc              # Cloudflare Wrangler 配置文件（脱敏）
 ├── LICENSE                     # MIT 开源许可证
 └── README.md                   # 项目工程与部署文档
 ```
@@ -156,63 +167,78 @@ curl -i -X POST "https://<your-worker-domain>/mcp" \
 
 ## 💻 常见 Agent 客户端对接模板
 
-### 1. Claude Desktop (`claude_desktop_config.json`)
+本项目提供两种接入方式，更多详细配置请查阅 [Agent 对接与 15 个 Stitch MCP 工具使用完整指南](docs/agent-mcp-guide.md)。
+
+### 🌟 推荐方式：使用内置 MCP 适配器（零密钥泄露）
+只需在 Agent 配置中指向 `bin/stitch-agent-mcp.mjs`，适配器会自动读取本地 `.env` 中的密钥，**无需在 Agent 配置文件中暴露任何明文 Key**：
+
+#### 1. Google Antigravity / Gemini CLI (`mcp_config.json`)
 ```json
 {
   "mcpServers": {
-    "stitch": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "https://<your-worker-domain>/mcp",
-        "--header",
-        "X-Goog-Api-Key: YOUR_API_KEY_HERE",
-        "--header",
-        "X-Gateway-Token: YOUR_GATEWAY_TOKEN"
-      ]
+    "StitchMCP": {
+      "command": "node",
+      "args": ["<path-to-repo>/bin/stitch-agent-mcp.mjs"]
     }
   }
 }
 ```
 
-### 2. Cursor (`~/.cursor/mcp.json` 或 UI 配置)
+#### 2. Claude Desktop (`claude_desktop_config.json`)
 ```json
 {
   "mcpServers": {
     "stitch": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "https://<your-worker-domain>/mcp",
-        "--header",
-        "X-Goog-Api-Key: YOUR_API_KEY_HERE",
-        "--header",
-        "X-Gateway-Token: YOUR_GATEWAY_TOKEN"
-      ]
+      "command": "node",
+      "args": ["<path-to-repo>/bin/stitch-agent-mcp.mjs"]
     }
   }
 }
 ```
 
-### 3. VS Code 插件 (Cline / Roo Code)
+#### 3. Cursor (`~/.cursor/mcp.json` 或 UI 配置)
 ```json
 {
   "mcpServers": {
     "stitch": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "https://<your-worker-domain>/mcp",
-        "--header",
-        "X-Goog-Api-Key: YOUR_API_KEY_HERE",
-        "--header",
-        "X-Gateway-Token: YOUR_GATEWAY_TOKEN"
-      ],
+      "command": "node",
+      "args": ["<path-to-repo>/bin/stitch-agent-mcp.mjs"]
+    }
+  }
+}
+```
+
+#### 4. VS Code 插件 (Cline / Roo Code)
+```json
+{
+  "mcpServers": {
+    "stitch": {
+      "command": "node",
+      "args": ["<path-to-repo>/bin/stitch-agent-mcp.mjs"],
       "disabled": false,
       "autoApprove": []
+    }
+  }
+}
+```
+
+---
+
+### 🌐 备选方式：通过官方 `mcp-remote` 命令行直连
+```json
+{
+  "mcpServers": {
+    "stitch": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "https://stitch.your-domain.com/mcp",
+        "--header",
+        "X-Goog-Api-Key: YOUR_API_KEY_HERE",
+        "--header",
+        "X-Gateway-Token: YOUR_GATEWAY_TOKEN"
+      ]
     }
   }
 }

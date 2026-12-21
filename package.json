@@ -7,7 +7,12 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "type-check": "tsc --noEmit",
-    "cf-typegen": "wrangler types"
+    "cf-typegen": "wrangler types",
+    "agent:mcp": "node bin/stitch-agent-mcp.mjs",
+    "agent:verify": "node bin/stitch-agent-mcp.mjs --verify",
+    "test:proxy": "powershell -ExecutionPolicy Bypass -File scripts/test-stitch-proxy.ps1",
+    "setup:cf": "powershell -ExecutionPolicy Bypass -File scripts/setup-cloudflare-auth.ps1",
+    "scan:security": "node scripts/check-desensitization.mjs"
   },
   "keywords": [
     "cloudflare-worker",

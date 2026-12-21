@@ -24,8 +24,11 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Local sensitive documentation and configs
-docs/
+# Local sensitive documentation and credentials (STRICTLY FORBIDDEN ON GITHUB)
+docs/local-*
+docs/*.local.*
+docs/*.local.md
+docs/private/
 *.local.*
 *.local.md
 *.local.jsonc
