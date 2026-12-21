@@ -8,6 +8,7 @@
     "deploy": "wrangler deploy",
     "deploy:local": "wrangler deploy --config wrangler.local.jsonc",
     "type-check": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
     "cf-typegen": "wrangler types",
     "agent:mcp": "node bin/stitch-agent-mcp.mjs",
     "agent:verify": "node bin/stitch-agent-mcp.mjs --verify",
