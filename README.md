@@ -135,6 +135,15 @@ npm run deploy
    ```
 2. 开启后，未附带 `X-Gateway-Token` 的外部请求将在边缘直接被拦截（HTTP 403）。
 
+### 可选环境变量说明
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `GATEWAY_TOKEN` | 未启用 | 启用后校验 `X-Gateway-Token` 请求头（恒定时间比对） |
+| `ALLOW_QUERY_TOKEN` | 禁用（非 `"true"`） | 仅在显式设为 `"true"` 时允许 `?gateway_token=` 查询参数回退；转发上游前始终剥离该参数 |
+| `REQUEST_TIMEOUT_MS` | `120000` | 等待上游返回响应头的超时时间（毫秒）；SSE 响应体流式传输不受此超时限制 |
+| `ALLOWED_ORIGINS` | `*` | 逗号分隔的 CORS 来源白名单；配置后仅反射匹配来源并返回 `Vary: Origin` |
+
 ---
 
 ## 🧪 验证与测试命令

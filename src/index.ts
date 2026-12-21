@@ -14,17 +14,32 @@ export interface Env {
   /**
    * Optional secret token to protect your worker from unauthorized public abuse.
    * If set in Cloudflare Worker environment variables, clients must supply
-   * either the 'X-Gateway-Token' header or '?gateway_token=...' in query string.
+   * the 'X-Gateway-Token' header (or '?gateway_token=...' only when
+   * ALLOW_QUERY_TOKEN === "true").
    * If unset or empty, requests are transparently forwarded without gateway auth.
    */
   GATEWAY_TOKEN?: string;
+  /**
+   * Set to "true" to allow passing the gateway token via '?gateway_token=...'.
+   * Disabled by default to prevent tokens from leaking into Observability logs.
+   */
+  ALLOW_QUERY_TOKEN?: string;
+  /**
+   * Timeout in milliseconds for waiting on upstream response headers.
+   * Defaults to 120000 (120s). Streaming SSE response bodies are not capped.
+   */
+  REQUEST_TIMEOUT_MS?: string;
+  /**
+   * Optional comma-separated CORS origin allowlist.
+   * When unset, empty, or "*", responds with "Access-Control-Allow-Origin: *".
+   */
+  ALLOWED_ORIGINS?: string;
 }
 
 const UPSTREAM_ORIGIN = "https://stitch.googleapis.com";
-const DEFAULT_REQUEST_TIMEOUT_MS = 60000; // 60s timeout for standard non-SSE requests
+const DEFAULT_REQUEST_TIMEOUT_MS = 120000; // 120s timeout for waiting on upstream response headers
 
-const CORS_HEADERS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
+const BASE_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH, HEAD",
   "Access-Control-Allow-Headers": "*",
   "Access-Control-Expose-Headers": "*",
@@ -33,9 +48,77 @@ const CORS_HEADERS: Record<string, string> = {
 
 const ALLOWED_METHODS = new Set(["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "HEAD"]);
 
+const textEncoder = new TextEncoder();
+
+async function timingSafeEqualStrings(a: string, b: string): Promise<boolean> {
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", textEncoder.encode(a)),
+    crypto.subtle.digest("SHA-256", textEncoder.encode(b)),
+  ]);
+  const bufA = new Uint8Array(hashA);
+  const bufB = new Uint8Array(hashB);
+
+  const subtleWithTimingSafeEqual = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (
+      x: ArrayBufferView | ArrayBuffer,
+      y: ArrayBufferView | ArrayBuffer
+    ) => boolean;
+  };
+  if (typeof subtleWithTimingSafeEqual.timingSafeEqual === "function") {
+    return subtleWithTimingSafeEqual.timingSafeEqual(bufA, bufB);
+  }
+
+  let diff = 0;
+  for (let i = 0; i < bufA.length; i++) {
+    diff |= bufA[i] ^ bufB[i];
+  }
+  return diff === 0;
+}
+
+function parseRequestTimeoutMs(raw?: string): number {
+  if (!raw || raw.trim().length === 0) {
+    return DEFAULT_REQUEST_TIMEOUT_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_REQUEST_TIMEOUT_MS;
+  }
+  return Math.floor(parsed);
+}
+
+function buildCorsHeaders(request: Request, env: Env): Record<string, string> {
+  const headers: Record<string, string> = { ...BASE_CORS_HEADERS };
+  const rawAllowed = env.ALLOWED_ORIGINS?.trim();
+
+  if (!rawAllowed || rawAllowed === "*") {
+    headers["Access-Control-Allow-Origin"] = "*";
+    return headers;
+  }
+
+  const allowedList = rawAllowed
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter((origin) => origin.length > 0);
+
+  if (allowedList.length === 0 || allowedList.includes("*")) {
+    headers["Access-Control-Allow-Origin"] = "*";
+    return headers;
+  }
+
+  headers["Vary"] = "Origin";
+  const requestOrigin = request.headers.get("Origin");
+  if (requestOrigin && allowedList.includes(requestOrigin)) {
+    headers["Access-Control-Allow-Origin"] = requestOrigin;
+  }
+
+  return headers;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const incomingUrl = new URL(request.url);
+    const requestId = request.headers.get("cf-ray") || crypto.randomUUID();
+    const corsHeaders = buildCorsHeaders(request, env);
 
     // 1. Method Validation
     if (!ALLOWED_METHODS.has(request.method)) {
@@ -45,13 +128,14 @@ export default {
             code: 405,
             status: "METHOD_NOT_ALLOWED",
             message: `Method ${request.method} is not allowed.`,
+            request_id: requestId,
           },
         }),
         {
           status: 405,
           headers: {
             "Content-Type": "application/json; charset=UTF-8",
-            ...CORS_HEADERS,
+            ...corsHeaders,
           },
         }
       );
@@ -61,7 +145,7 @@ export default {
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
-        headers: CORS_HEADERS,
+        headers: corsHeaders,
       });
     }
 
@@ -91,7 +175,7 @@ export default {
           status: 200,
           headers: {
             "Content-Type": "application/json; charset=UTF-8",
-            ...CORS_HEADERS,
+            ...corsHeaders,
           },
         }
       );
@@ -99,11 +183,19 @@ export default {
 
     // 4. Gateway Anti-Abuse Token Verification (If configured)
     if (env.GATEWAY_TOKEN && env.GATEWAY_TOKEN.trim().length > 0) {
-      const clientToken =
-        request.headers.get("X-Gateway-Token") ||
-        incomingUrl.searchParams.get("gateway_token");
+      const headerToken = request.headers.get("X-Gateway-Token");
+      const queryToken =
+        env.ALLOW_QUERY_TOKEN === "true"
+          ? incomingUrl.searchParams.get("gateway_token")
+          : null;
+      const clientToken = headerToken || queryToken;
 
-      if (clientToken !== env.GATEWAY_TOKEN) {
+      const isAuthorized =
+        typeof clientToken === "string" &&
+        clientToken.length > 0 &&
+        (await timingSafeEqualStrings(clientToken, env.GATEWAY_TOKEN));
+
+      if (!isAuthorized) {
         return new Response(
           JSON.stringify(
             {
@@ -111,6 +203,7 @@ export default {
                 code: 403,
                 status: "FORBIDDEN",
                 message: "Unauthorized gateway access. Missing or invalid X-Gateway-Token.",
+                request_id: requestId,
               },
             },
             null,
@@ -120,7 +213,7 @@ export default {
             status: 403,
             headers: {
               "Content-Type": "application/json; charset=UTF-8",
-              ...CORS_HEADERS,
+              ...corsHeaders,
             },
           }
         );
@@ -139,24 +232,22 @@ export default {
     const headers = new Headers(request.headers);
     headers.set("Host", "stitch.googleapis.com");
 
-    // Remove Cloudflare internal edge headers and private gateway token
-    headers.delete("cf-connecting-ip");
-    headers.delete("cf-ipcountry");
-    headers.delete("cf-ray");
-    headers.delete("cf-visitor");
-    headers.delete("x-gateway-token");
-
-    // 7. Timeout & Abort Control
-    // For standard requests, enforce timeout; for SSE streams, skip short timeout
-    const isSseClient = (request.headers.get("Accept") || "").includes("text/event-stream");
-    const abortController = new AbortController();
-    let timeoutId: any = null;
-
-    if (!isSseClient) {
-      timeoutId = setTimeout(() => {
-        abortController.abort("Upstream request timed out");
-      }, DEFAULT_REQUEST_TIMEOUT_MS);
+    // Remove Cloudflare internal edge headers, client IP headers, and private gateway token
+    for (const key of Array.from(headers.keys())) {
+      if (key.toLowerCase().startsWith("cf-")) {
+        headers.delete(key);
+      }
     }
+    headers.delete("x-gateway-token");
+    headers.delete("x-forwarded-for");
+    headers.delete("x-real-ip");
+
+    // 7. Timeout & Abort Control (applies only while waiting for upstream response headers)
+    const timeoutMs = parseRequestTimeoutMs(env.REQUEST_TIMEOUT_MS);
+    const abortController = new AbortController();
+    let timeoutId: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      abortController.abort("Upstream request timed out");
+    }, timeoutMs);
 
     // 8. Build Fetch Options with zero-buffering Streaming Body
     const fetchOptions: RequestInit = {
@@ -176,15 +267,17 @@ export default {
       // 9. Forward request to upstream Google Stitch API
       const upstreamResponse = await fetch(targetUrl.toString(), fetchOptions);
 
-      if (timeoutId) {
+      if (timeoutId !== null) {
         clearTimeout(timeoutId);
+        timeoutId = null;
       }
 
       // 10. Clone and adapt Response Headers
       const responseHeaders = new Headers(upstreamResponse.headers);
 
-      // Inject CORS headers
-      for (const [key, value] of Object.entries(CORS_HEADERS)) {
+      // Inject CORS headers (remove upstream allow-origin when not allowed by allowlist)
+      responseHeaders.delete("Access-Control-Allow-Origin");
+      for (const [key, value] of Object.entries(corsHeaders)) {
         responseHeaders.set(key, value);
       }
 
@@ -203,18 +296,21 @@ export default {
         headers: responseHeaders,
       });
     } catch (error: unknown) {
-      if (timeoutId) {
+      if (timeoutId !== null) {
         clearTimeout(timeoutId);
+        timeoutId = null;
       }
 
       const isTimeout =
-        error instanceof Error &&
-        (error.name === "AbortError" || error.message.includes("timed out"));
+        abortController.signal.aborted ||
+        (error instanceof Error &&
+          (error.name === "AbortError" || error.message.includes("timed out"))) ||
+        (typeof error === "string" && error.includes("timed out"));
 
       const statusCode = isTimeout ? 504 : 502;
       const statusText = isTimeout ? "GATEWAY_TIMEOUT" : "BAD_GATEWAY";
       const userMessage = isTimeout
-        ? "Request to upstream Stitch API timed out after 60 seconds."
+        ? `Request to upstream Stitch API timed out after ${timeoutMs}ms.`
         : "Failed to establish connection with upstream Stitch API service.";
 
       return new Response(
@@ -224,6 +320,7 @@ export default {
               code: statusCode,
               status: statusText,
               message: userMessage,
+              request_id: requestId,
               timestamp: new Date().toISOString(),
             },
           },
@@ -234,7 +331,7 @@ export default {
           status: statusCode,
           headers: {
             "Content-Type": "application/json; charset=UTF-8",
-            ...CORS_HEADERS,
+            ...corsHeaders,
           },
         }
       );

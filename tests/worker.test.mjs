@@ -236,4 +236,210 @@ describe('worker proxy', () => {
     assert.equal(body.error.status, 'GATEWAY_TIMEOUT');
     assert.equal(body.error.code, 504);
   });
+
+  test('query token is rejected by default and allowed only when ALLOW_QUERY_TOKEN=true', async () => {
+    let forwardedUrl = '';
+    globalThis.fetch = async (url) => {
+      forwardedUrl = String(url);
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const req = new Request('https://example.test/mcp?gateway_token=test-gateway-token&foo=bar', {
+      method: 'POST',
+      headers: {
+        'X-Goog-Api-Key': 'test-api-key',
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+
+    const deniedRes = await worker.fetch(
+      req.clone(),
+      { GATEWAY_TOKEN: 'test-gateway-token' },
+      MOCK_CTX
+    );
+    assert.equal(deniedRes.status, 403);
+    assert.equal(forwardedUrl, '');
+
+    const allowedRes = await worker.fetch(
+      req,
+      { GATEWAY_TOKEN: 'test-gateway-token', ALLOW_QUERY_TOKEN: 'true' },
+      MOCK_CTX
+    );
+    assert.equal(allowedRes.status, 200);
+    assert.equal(forwardedUrl, 'https://stitch.googleapis.com/mcp?foo=bar');
+  });
+
+  test('strips all cf-* headers plus x-forwarded-for and x-real-ip before forwarding', async () => {
+    let forwardedHeaders = null;
+    globalThis.fetch = async (_url, init) => {
+      forwardedHeaders = headersToPlain(init.headers);
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const req = new Request('https://example.test/mcp', {
+      method: 'POST',
+      headers: {
+        'X-Goog-Api-Key': 'test-api-key',
+        'cf-worker': 'my-worker',
+        'cf-ew-via': '15',
+        'cf-connecting-ip': '1.2.3.4',
+        'x-forwarded-for': '203.0.113.10',
+        'x-real-ip': '203.0.113.10',
+      },
+      body: '{}',
+    });
+
+    const res = await worker.fetch(req, {}, MOCK_CTX);
+    assert.equal(res.status, 200);
+    assert.equal(forwardedHeaders['x-goog-api-key'], 'test-api-key');
+    for (const key of Object.keys(forwardedHeaders)) {
+      assert.equal(key.startsWith('cf-'), false, `unexpected cf-* header forwarded: ${key}`);
+    }
+    assert.equal(forwardedHeaders['x-forwarded-for'], undefined);
+    assert.equal(forwardedHeaders['x-real-ip'], undefined);
+  });
+
+  test('enforces REQUEST_TIMEOUT_MS on response headers even with SSE Accept header', async () => {
+    globalThis.fetch = async (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error('mock fetch should have aborted'));
+        }, 5000);
+        init.signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            const err = new Error('The operation was aborted');
+            err.name = 'AbortError';
+            reject(err);
+          },
+          { once: true }
+        );
+      });
+
+    const timeoutReq = new Request('https://example.test/mcp', {
+      method: 'POST',
+      headers: {
+        'X-Goog-Api-Key': 'test-api-key',
+        'Accept': 'application/json, text/event-stream',
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+
+    const timeoutRes = await worker.fetch(
+      timeoutReq,
+      { REQUEST_TIMEOUT_MS: '50' },
+      MOCK_CTX
+    );
+    assert.equal(timeoutRes.status, 504);
+    const timeoutBody = await timeoutRes.json();
+    assert.equal(timeoutBody.error.status, 'GATEWAY_TIMEOUT');
+    assert.match(timeoutBody.error.message, /50ms/);
+
+    const sseBody = 'data: {"ok":true}\n\n';
+    globalThis.fetch = async () =>
+      new Response(sseBody, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+
+    const sseRes = await worker.fetch(
+      new Request('https://example.test/mcp', {
+        method: 'POST',
+        headers: {
+          'X-Goog-Api-Key': 'test-api-key',
+          'Accept': 'application/json, text/event-stream',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      }),
+      { REQUEST_TIMEOUT_MS: '50' },
+      MOCK_CTX
+    );
+    assert.equal(sseRes.status, 200);
+    assert.equal(await sseRes.text(), sseBody);
+  });
+
+  test('error responses include request_id from cf-ray or generated fallback', async () => {
+    const req403WithRay = new Request('https://example.test/mcp', {
+      method: 'POST',
+      headers: { 'cf-ray': 'ray-403-test' },
+    });
+    const res403WithRay = await worker.fetch(
+      req403WithRay,
+      { GATEWAY_TOKEN: 'secret' },
+      MOCK_CTX
+    );
+    assert.equal(res403WithRay.status, 403);
+    assert.equal((await res403WithRay.json()).error.request_id, 'ray-403-test');
+
+    globalThis.fetch = async () => {
+      throw new Error('network down');
+    };
+    const res502NoRay = await worker.fetch(
+      new Request('https://example.test/mcp', { method: 'POST', body: '{}' }),
+      {},
+      MOCK_CTX
+    );
+    assert.equal(res502NoRay.status, 502);
+    const body502 = await res502NoRay.json();
+    assert.equal(typeof body502.error.request_id, 'string');
+    assert.ok(body502.error.request_id.length > 0);
+
+    globalThis.fetch = async () => {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      throw err;
+    };
+    const res504WithRay = await worker.fetch(
+      new Request('https://example.test/mcp', {
+        method: 'POST',
+        headers: { 'cf-ray': 'ray-504-test' },
+        body: '{}',
+      }),
+      {},
+      MOCK_CTX
+    );
+    assert.equal(res504WithRay.status, 504);
+    assert.equal((await res504WithRay.json()).error.request_id, 'ray-504-test');
+  });
+
+  test('ALLOWED_ORIGINS reflects matching Origin with Vary and omits non-matching Origin', async () => {
+    const env = { ALLOWED_ORIGINS: 'https://allowed.example, https://other.example' };
+
+    const allowedRes = await worker.fetch(
+      new Request('https://example.test/mcp', {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://allowed.example' },
+      }),
+      env,
+      MOCK_CTX
+    );
+    assert.equal(allowedRes.status, 204);
+    assert.equal(
+      allowedRes.headers.get('access-control-allow-origin'),
+      'https://allowed.example'
+    );
+    assert.equal(allowedRes.headers.get('vary'), 'Origin');
+
+    const deniedRes = await worker.fetch(
+      new Request('https://example.test/mcp', {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example' },
+      }),
+      env,
+      MOCK_CTX
+    );
+    assert.equal(deniedRes.status, 204);
+    assert.equal(deniedRes.headers.get('access-control-allow-origin'), null);
+    assert.equal(deniedRes.headers.get('vary'), 'Origin');
+  });
 });
