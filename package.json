@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "deploy:local": "wrangler deploy --config wrangler.local.jsonc",
     "type-check": "tsc --noEmit",
     "cf-typegen": "wrangler types",
     "agent:mcp": "node bin/stitch-agent-mcp.mjs",
@@ -23,6 +24,9 @@
   ],
   "author": "h382110229",
   "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261013.1",
     "typescript": "^5.7.3",

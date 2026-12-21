@@ -105,6 +105,8 @@ npx wrangler login
 npm run deploy
 ```
 
+> **提示**：仓库内的 `wrangler.jsonc` 为开源占位模板。本地生产部署请复制为 `wrangler.local.jsonc`（已被 `.gitignore` 忽略）并运行 `npm run deploy:local`；GitHub Actions `deploy.yml` 仅限手动 `workflow_dispatch` 触发。
+
 ---
 
 ## 🌐 绑定自定义域名
@@ -246,9 +248,10 @@ curl -i -X POST "https://<your-worker-domain>/mcp" \
 
 ---
 
-## 🤖 GitHub Actions 自动持续交付
+## 🤖 GitHub Actions CI/CD 工作流
 
-推送代码至 `main` 分支时触发自动构建与发布。请在 GitHub 仓库 **Settings** ➔ **Secrets and variables** ➔ **Actions** 中添加：
+- **`ci.yml`**：推送代码至 `main` 分支或发起 PR 时自动运行类型检查与脱敏安全扫描。
+- **`deploy.yml`**：仅限手动 `workflow_dispatch` 触发部署。请在 GitHub 仓库 **Settings** ➔ **Secrets and variables** ➔ **Actions** 中添加：
 
 | Secret 名称 | 描述 |
 |---|---|
